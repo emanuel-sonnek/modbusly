@@ -1,0 +1,29 @@
+# PyModbus test server for Modbusly's interoperability tests
+# (docs/testing.md). Test infrastructure only, never part of a release.
+# Started by scripts/interop-pymodbus.sh with Podman (scripts/test-server.sh).
+
+# Python 3.14.10 on Debian trixie, pinned by digest.
+FROM docker.io/library/python:3.14.10-slim-trixie@sha256:fa99b65193ea9dbde3fc2367f43d3a2907571ce2a15213a86f0053e1d49d8456
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+COPY requirements.txt ./
+RUN pip install --require-hashes --only-binary=:all: -r requirements.txt
+
+COPY server.py healthcheck.py ./
+
+USER 10001:10001
+EXPOSE 5020
+
+# A real Modbus request, not just an open port; the scripts wait for it
+# (scripts/test-server.sh). Checked every 2 seconds; no --start-interval,
+# which Podman before 5.2 rejects.
+HEALTHCHECK --start-period=60s --interval=2s --timeout=3s --retries=3 \
+    CMD ["python", "/app/healthcheck.py"]
+
+ENTRYPOINT ["python", "/app/server.py"]

@@ -1,0 +1,9 @@
+# podman-compose for the Compose check of the CI podman job (ci.yml),
+# pinned by version and SHA-256 (pip --require-hashes). Wheels for
+# CPython 3.12 on linux x86_64 (ubuntu-24.04 runner).
+podman-compose==1.6.0 \
+    --hash=sha256:98e48af25d44c10ecef948163bfcca002e32aa8bbb7e66593fbd4faff7270c30
+python-dotenv==1.2.4 \
+    --hash=sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc
+pyyaml==6.0.4 \
+    --hash=sha256:93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0

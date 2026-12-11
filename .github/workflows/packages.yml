@@ -1,0 +1,151 @@
+# Package managers: when a maintainer publishes a release (not a
+# pre-release), writes its Homebrew formula, Scoop manifest and winget
+# manifests with scripts/package-manifests.sh from the release's
+# checksums.txt, and commits the formula to <owner>/homebrew-tap and the
+# Scoop manifest to <owner>/scoop-bucket. The winget manifests are kept as
+# an artifact for a pull request to microsoft/winget-pkgs, which a
+# maintainer opens by hand. Setup and procedure:
+# docs/releasing.md#package-managers.
+#
+# Runs on "published" only: the release workflow creates a draft, whose
+# download links do not work before it is published. To repeat a run, start
+# "Run workflow" from the release's tag (the packages environment admits
+# tags only).
+#
+# The token that may push to the two repositories exists only in the
+# packages environment and only in the job that pushes; that job runs no
+# code from this repository and no third-party action.
+name: Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of a published release, for example v1.2.3
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  manifests:
+    name: Write the manifests
+    # Pre-releases are not packaged.
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Release is published and not a pre-release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$TAG is not a release tag vMAJOR.MINOR.PATCH; pre-releases are not packaged"
+            exit 1
+          fi
+          state="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')"
+          if [[ "$state" != "false false" ]]; then
+            echo "::error::release $TAG is a draft or a pre-release (isDraft isPrerelease: $state)"
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=${TAG#v}"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+          persist-credentials: false
+      - name: Download checksums.txt of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern checksums.txt --dir "$RUNNER_TEMP"
+      - name: Write the manifests
+        env:
+          MODBUSLY_REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: scripts/package-manifests.sh "$VERSION" "$RUNNER_TEMP/checksums.txt" "$RUNNER_TEMP/packages"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # winget/ holds the manifests for the pull request to
+          # microsoft/winget-pkgs.
+          name: package-manifests
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Update the ${{ matrix.name }}
+    needs: manifests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Holds the secret PACKAGES_TOKEN: a fine-grained token with write
+    # access to the contents of the two repositories only.
+    environment: packages
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Homebrew tap
+            repository: homebrew-tap
+            source: homebrew
+          - name: Scoop bucket
+            repository: scoop-bucket
+            source: scoop
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-manifests
+          path: ${{ runner.temp }}/packages
+      - name: Commit and push the manifest
+        env:
+          TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+          TARGET: ${{ github.repository_owner }}/${{ matrix.repository }}
+          SOURCE: ${{ runner.temp }}/packages/${{ matrix.source }}
+          VERSION: ${{ needs.manifests.outputs.version }}
+          # Optional repository variables; without them the commit is the
+          # Actions bot's.
+          GIT_NAME: ${{ vars.PACKAGES_GIT_NAME }}
+          GIT_EMAIL: ${{ vars.PACKAGES_GIT_EMAIL }}
+        run: |
+          if [[ -z "$TOKEN" ]]; then
+            echo "::error::the packages environment has no secret PACKAGES_TOKEN (docs/releasing.md#package-managers)"
+            exit 1
+          fi
+          # The token goes into an HTTP header of each git command, never
+          # into a URL or .git/config; its encoded form is masked as well.
+          encoded="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          echo "::add-mask::$encoded"
+          auth="AUTHORIZATION: basic $encoded"
+          dir="$RUNNER_TEMP/target"
+          git -c "http.https://github.com/.extraheader=$auth" clone --quiet --depth 1 "https://github.com/$TARGET.git" "$dir"
+          # A repository created without any commit has no branch yet.
+          git -C "$dir" rev-parse --verify --quiet HEAD >/dev/null || git -C "$dir" checkout --quiet -b main
+          cp -R "$SOURCE/." "$dir/"
+          git -C "$dir" add --all
+          if git -C "$dir" diff --cached --quiet; then
+            echo "$TARGET already has modbusly $VERSION"
+            exit 0
+          fi
+          git -C "$dir" \
+            -c user.name="${GIT_NAME:-github-actions[bot]}" \
+            -c user.email="${GIT_EMAIL:-41898282+github-actions[bot]@users.noreply.github.com}" \
+            commit --quiet -m "chore(modbusly): update to $VERSION"
+          git -C "$dir" -c "http.https://github.com/.extraheader=$auth" push --quiet origin HEAD
+          echo "Pushed modbusly $VERSION to $TARGET"

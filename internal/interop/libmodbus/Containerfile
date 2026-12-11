@@ -1,0 +1,67 @@
+# libmodbus test server for Modbusly's interoperability tests
+# (docs/testing.md). Test infrastructure only, never part of a release;
+# libmodbus is linked into this server, never into Modbusly. Started by
+# scripts/interop-libmodbus.sh with Podman (scripts/test-server.sh).
+
+# Debian trixie, pinned by digest, for both stages: the server links
+# libmodbus statically and glibc dynamically. (libmodbus 3.2.0 does not
+# build with musl: its RTU backend needs termios2.)
+FROM docker.io/library/debian:trixie-20261020-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad AS build
+
+# The pipe that checks the tarball must fail on any failing command.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Packages stay unpinned: the base image is pinned by digest, and Debian
+# removes superseded package versions from its archive, so a version pin would
+# break the build at the next security update. Test infrastructure only.
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev make \
+    && rm -rf /var/lib/apt/lists/*
+
+# libmodbus 3.2.0 release tarball; the build fails unless its SHA-256 matches
+# the digest GitHub lists for the release asset. To update, follow
+# docs/testing.md ("Updating libmodbus"). Downloaded and checked with curl and
+# sha256sum, because Podman 4.9 (Buildah 1.33) does not support
+# ADD --checksum.
+ARG LIBMODBUS_VERSION=3.2.0
+ARG LIBMODBUS_SHA256=72239f319b9b8483e3d393c5a60865d734fcff18a8abbb2486e389834a2f6ef1
+RUN mkdir -p /src \
+    && curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+        --max-time 120 --retry 3 \
+        --output /src/libmodbus.tar.gz \
+        "https://github.com/stephane/libmodbus/releases/download/v${LIBMODBUS_VERSION}/libmodbus-${LIBMODBUS_VERSION}.tar.gz" \
+    && echo "${LIBMODBUS_SHA256}  /src/libmodbus.tar.gz" | sha256sum --check --strict -
+
+ENV CFLAGS="-O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2"
+
+WORKDIR /src
+RUN tar -xzf libmodbus.tar.gz
+
+WORKDIR /src/libmodbus-${LIBMODBUS_VERSION}
+RUN ./configure --prefix=/opt/libmodbus --enable-static --disable-shared --disable-tests \
+    && make -j"$(nproc)" \
+    && make install
+
+WORKDIR /src
+COPY server.c ./
+RUN mkdir /out \
+    && cc $CFLAGS -std=c11 -Wall -Wextra -Wpedantic -Werror -pie -fPIE \
+        -I/opt/libmodbus/include/modbus server.c /opt/libmodbus/lib/libmodbus.a \
+        -o /out/libmodbus-server
+
+# Runtime stage: the server binary on a slim base, without compiler.
+FROM docker.io/library/debian:trixie-20261020-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
+
+COPY --from=build /out/libmodbus-server /usr/local/bin/libmodbus-server
+
+USER 10001:10001
+EXPOSE 1502
+
+# A real Modbus request, not just an open port; the scripts wait for it
+# (scripts/test-server.sh). Checked every 2 seconds; no --start-interval,
+# which Podman before 5.2 rejects.
+HEALTHCHECK --start-period=30s --interval=2s --timeout=3s --retries=3 \
+    CMD ["/usr/local/bin/libmodbus-server", "--healthcheck"]
+
+ENTRYPOINT ["/usr/local/bin/libmodbus-server"]

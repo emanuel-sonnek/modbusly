@@ -1,0 +1,22 @@
+# Build context of the production image (Containerfile): only the sources the
+# build needs. Everything else stays out, including .git, local builds,
+# installed dependencies and test output.
+*
+!go.mod
+!LICENSE
+!scripts/third-party-notices.sh
+!cmd
+!internal
+!web
+
+# Generated in the image from web/; a local build must not leak in.
+internal/webui/dist
+# Interoperability test servers and Go tests are not part of the build.
+internal/interop
+**/*_test.go
+**/testdata
+
+web/node_modules
+web/test-results
+web/playwright-report
+web/coverage

@@ -1,0 +1,34 @@
+# Checks the links of a pull request that changes documentation. CI skips
+# pull requests that change only documentation (ci.yml); its static checks
+# job runs the same link check on every other change.
+name: Docs
+
+on:
+  pull_request:
+    paths:
+      - "**/*.md"
+      - "docs/**"
+      - scripts/check-docs.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  links:
+    name: Links in the documentation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Links in the documentation
+        run: scripts/check-docs.sh

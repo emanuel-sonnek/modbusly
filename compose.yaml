@@ -1,0 +1,46 @@
+# Example: Modbusly with Podman Compose (docs/podman.md).
+#
+#   BUILDAH_FORMAT=docker podman compose up -d --build
+#   podman compose logs modbusly      # shows the launch URL with its token
+#
+# BUILDAH_FORMAT=docker keeps the image's health check (docs/podman.md).
+#
+# The web interface is published on this machine's loopback address only.
+# Serving it to other machines needs a deliberate change; read
+# "Access from other machines" in docs/podman.md first.
+name: modbusly
+
+services:
+  modbusly:
+    build: .
+    image: modbusly:local
+    environment:
+      # Empty: a new random token on every start, printed in the log. Set a
+      # random token of at least 32 characters (for example
+      # openssl rand -base64 32) in the environment or an .env file to keep
+      # it across restarts.
+      MODBUSLY_TOKEN: ${MODBUSLY_TOKEN:-}
+      # Extra names or addresses the browser may use, comma-separated; for
+      # example 192.168.1.20:7502 together with a non-loopback port below.
+      MODBUSLY_ALLOWED_HOSTS: ${MODBUSLY_ALLOWED_HOSTS:-}
+    ports:
+      # Host and container port must match, because the browser's Host
+      # header must name the port Modbusly listens on; to change both, set
+      # MODBUSLY_LISTEN=0.0.0.0:<port> above and publish <port>:<port>.
+      - "127.0.0.1:7502:7502"
+    volumes:
+      - modbusly-data:/data
+    # Modbus servers on the host are reached as host.containers.internal;
+    # Podman adds this name to every container.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 128
+    stop_grace_period: 10s
+    restart: unless-stopped
+
+volumes:
+  modbusly-data:

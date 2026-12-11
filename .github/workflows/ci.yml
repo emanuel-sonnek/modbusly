@@ -1,0 +1,408 @@
+# Continuous integration: the checks of docs/development.md#checks and
+# docs/testing.md that GitHub-hosted runners can run. Which job runs what, on
+# which operating system, and what is only built and never run:
+# docs/testing.md#continuous-integration.
+#
+# Pull requests run the Linux jobs only, and Playwright in Chromium only,
+# so that they finish in a few minutes and never wait for a macOS runner,
+# whose queue is often long.
+# The full run (Go tests and smoke tests on Windows and macOS, the latest
+# stable Go, Playwright in Firefox) is the weekly run on main, a run started
+# by hand ("Run workflow", any branch) and the run the release workflow
+# calls before every release. There is no run on push: a pull request has
+# already tested the merge result that lands on main. Jobs are split where
+# that shortens the longest path of a run: the frontend checks run beside
+# the build, so that the jobs needing the binaries start early, and
+# Playwright runs each browser in two shards.
+#
+# Actions come only from the actions organisation, pinned to the commit of
+# their release; update a pin by resolving the new tag with
+# `git ls-remote https://github.com/actions/<name> refs/tags/<tag>` and
+# reviewing its action.yml. Tools run with `go run module@version` (checksums
+# verified by the Go checksum database) or in images pinned by digest.
+name: CI
+
+on:
+  pull_request:
+    # Documentation alone needs none of these jobs; docs.yml checks its
+    # links.
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - LICENSE
+  schedule:
+    # Weekly, so that advisories published since the last push reach
+    # govulncheck and npm audit.
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+  # The release workflow runs every check before it builds a release.
+  workflow_call:
+    inputs:
+      release:
+        description: Called by the release workflow, whose smoke jobs run the Go tests and start every release binary on its own platform
+        type: boolean
+        default: false
+
+# Read-only token; no job needs more, and no job uses a secret.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A new push to a pull request cancels the run it supersedes; the weekly,
+  # manual and release runs always complete.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  STATICCHECK: honnef.co/go/tools/cmd/staticcheck@v0.8.2 # 2026.2.2
+  GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.9.0
+  ACTIONLINT: github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+  # The version docs/development.md runs locally, pinned by digest here.
+  SHELLCHECK_IMAGE: docker.io/koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+  # Lints the Containerfiles; pinned by digest of its multi-platform index.
+  HADOLINT_IMAGE: docker.io/hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
+
+jobs:
+  checks:
+    name: Static checks (Go, vulnerabilities, docs, scripts, workflows)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go
+        with:
+          cache-key: checks
+      - name: Go version matches the toolchain in go.mod
+        run: |
+          want="$(sed -n 's/^toolchain //p' go.mod)"
+          echo "go.mod toolchain: $want, installed: $(go env GOVERSION)"
+          [[ "$(go env GOVERSION)" == "$want" ]]
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [[ -n "$unformatted" ]]; then
+            echo "::error::gofmt would reformat these files (run gofmt -w):"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go.mod is tidy
+        run: go mod tidy -diff
+      - name: go vet
+        run: |
+          go vet ./...
+          go vet -tags interop_pymodbus,interop_libmodbus ./...
+          go vet -tags smoke,podman,release ./cmd/modbusly
+          GOOS=windows go vet ./...
+          GOOS=darwin go vet ./...
+      - name: staticcheck
+        run: |
+          go run "$STATICCHECK" ./...
+          go run "$STATICCHECK" -tags interop_pymodbus,interop_libmodbus,smoke,podman,release ./...
+      - name: govulncheck
+        run: go run "$GOVULNCHECK" ./...
+      - name: Links in the documentation
+        run: scripts/check-docs.sh
+      - name: shellcheck
+        run: |
+          scripts/podman-pull.sh "$SHELLCHECK_IMAGE"
+          podman run --rm -v "$PWD:/mnt:ro" -w /mnt "$SHELLCHECK_IMAGE" -x scripts/*.sh
+      - name: actionlint
+        # actionlint passes run: blocks to shellcheck when it is on PATH.
+        run: go run "$ACTIONLINT" -color
+      - name: Package manager manifests
+        # scripts/package-manifests.sh with made-up checksums: the formula
+        # must be valid Ruby, the Scoop manifest valid JSON.
+        run: |
+          dir="$RUNNER_TEMP/package-manifests"
+          mkdir -p "$dir"
+          for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
+            ext=tar.gz
+            [[ "$target" == windows_* ]] && ext=zip
+            printf '%s  modbusly_1.2.3_%s.%s\n' "$(sha256sum <<<"$target" | cut -c1-64)" "$target" "$ext"
+          done > "$dir/checksums.txt"
+          scripts/package-manifests.sh 1.2.3 "$dir/checksums.txt" "$dir/out"
+          ruby -c "$dir/out/homebrew/Formula/modbusly.rb"
+          python3 -m json.tool "$dir/out/scoop/bucket/modbusly.json" >/dev/null
+          ls -R "$dir/out/winget"
+
+  go-test:
+    name: Go tests (Linux, race detector)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go
+        with:
+          cache-key: go-test
+      - name: Go version
+        run: go version
+      - name: go test -race
+        # One run with the race detector, which runs every test as well. It
+        # needs cgo; only the tests use it, never a release build, and the
+        # build job tests the cgo-free production binary.
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
+
+  frontend:
+    name: Frontend checks (audit, ESLint, Vitest)
+    # Its own job, beside build, so that the jobs needing the binaries do
+    # not wait for the slowest checks; the type check is part of the
+    # frontend build (tsc -b) in the build job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: npm ci
+        working-directory: web
+        # web/.npmrc refuses install scripts and other Node.js versions.
+        run: npm ci --no-fund
+      - name: npm audit
+        working-directory: web
+        run: |
+          npm audit --omit=dev
+          npm audit --audit-level=high
+      - name: Test and build tools are not production dependencies
+        working-directory: web
+        run: |
+          tree="$(npm ls --omit=dev --all --parseable)"
+          leaked="$(grep -E '/node_modules/(vitest|@vitest/[^/]+|jsdom|@testing-library/[^/]+|@playwright/[^/]+|playwright|playwright-core|@axe-core/[^/]+|eslint|typescript|vite|@vitejs/[^/]+|tailwindcss|@tailwindcss/[^/]+)$' <<<"$tree" || true)"
+          if [[ -n "$leaked" ]]; then
+            echo "::error::test or build packages in the production dependency tree:"
+            echo "$leaked"
+            exit 1
+          fi
+      - name: ESLint
+        working-directory: web
+        run: npm run lint
+      - name: Vitest
+        working-directory: web
+        run: npm test
+
+  build:
+    name: Production builds and Linux smoke test
+    # Kept to what the later jobs need, so that they start early.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: ./.github/actions/setup-go
+        with:
+          cache-key: build
+      - name: npm ci
+        working-directory: web
+        run: npm ci --no-fund --no-audit
+      - name: Frontend build with type check
+        working-directory: web
+        # tsc -b, then vite build.
+        run: npm run build
+      - name: go vet and go test with the embedded web interface
+        run: |
+          go vet -tags embedui ./...
+          go test -count=1 -tags embedui ./cmd/... ./internal/webui
+      - name: Cross-compile and check build settings
+        env:
+          OUT_DIR: ${{ github.workspace }}/bin/cross
+        run: VERSION="ci-${GITHUB_SHA:0:12}" scripts/cross-build.sh
+      - name: Smoke test of the production binary (Linux amd64)
+        env:
+          MODBUSLY_SMOKE_BIN: ${{ github.workspace }}/bin/cross/modbusly-linux-amd64
+        run: go test -tags smoke -count=1 -run '^TestSmoke' -v ./cmd/modbusly
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries
+          path: bin/cross/
+          if-no-files-found: error
+          # Only the later jobs of this run need them.
+          retention-days: 1
+
+  e2e:
+    name: End-to-end tests (Playwright, ${{ matrix.project }} ${{ matrix.shard }}/2)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pull requests run Chromium only; the full run adds Firefox. Each
+        # browser runs in two shards of whole test files, each with its own
+        # binary and PyModbus server, so the shards share no state.
+        project: ${{ fromJSON(github.event_name == 'pull_request' && '["chromium"]' || '["chromium","firefox"]') }}
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: npm ci
+        working-directory: web
+        run: npm ci --no-fund
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: bin/cross
+      - name: Use the production binary
+        run: install -m 0755 bin/cross/modbusly-linux-amd64 bin/modbusly
+      - name: Generate and mask the launch token
+        # Playwright error messages may contain the launch URL; masking
+        # keeps the token out of the log.
+        run: |
+          token="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')"
+          echo "::add-mask::$token"
+          echo "MODBUSLY_E2E_TOKEN=$token" >> "$GITHUB_ENV"
+      - name: Playwright
+        env:
+          PROJECT: ${{ matrix.project }}
+          SHARD: ${{ matrix.shard }}
+        run: scripts/e2e.sh "--project=$PROJECT" "--shard=$SHARD/2"
+      - name: Keep traces and screenshots of failed tests
+        if: failure()
+        # They contain only data of this run: the launch token of a binary
+        # that has stopped, and the PyModbus fixture.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-test-results-${{ matrix.project }}-${{ matrix.shard }}
+          path: web/test-results/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  containers:
+    name: Podman image and interoperability (PyModbus, libmodbus)
+    # Podman 4.9.3, the oldest version the Containerfile and scripts support.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go
+        with:
+          cache-key: containers
+      - name: Podman version
+        run: podman version --format 'Podman {{.Client.Version}}'
+      - name: Containerfiles are clean
+        # Fails fast on hadolint warnings, before any image is built. Podman
+        # has no equivalent of docker build --check.
+        run: |
+          scripts/podman-pull.sh "$HADOLINT_IMAGE"
+          for file in Containerfile internal/interop/pymodbus/Containerfile internal/interop/libmodbus/Containerfile; do
+            echo "hadolint $file"
+            podman run --rm -i "$HADOLINT_IMAGE" hadolint --failure-threshold warning - < "$file"
+          done
+      - name: Compose file is valid for podman compose
+        # podman compose delegates to podman-compose, pinned with hashes; the
+        # provider variable keeps it from picking the runner's Docker Compose.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/podman-compose"
+          "$RUNNER_TEMP/podman-compose/bin/pip" install --quiet --require-hashes \
+            --only-binary :all: -r .github/podman-compose-requirements.txt
+          PODMAN_COMPOSE_PROVIDER="$RUNNER_TEMP/podman-compose/bin/podman-compose" \
+            podman compose -f compose.yaml config --quiet
+      - name: Production image smoke test
+        # Builds the image and runs it against the PyModbus test server; the
+        # script masks its launch token.
+        run: scripts/podman-smoke.sh
+      - name: Interoperability with PyModbus
+        # Runs even if an earlier step failed, as its own job did before; the
+        # PyModbus image the smoke test built is reused.
+        if: ${{ !cancelled() }}
+        run: scripts/interop-pymodbus.sh -v
+      - name: Interoperability with libmodbus
+        if: ${{ !cancelled() }}
+        run: scripts/interop-libmodbus.sh -v
+
+  go-stable:
+    name: Go tests (Linux, latest stable Go)
+    # Full runs only, release runs included. go.mod requires Go 1.27, so
+    # 1.26, the other supported release, cannot build Modbusly. "stable" is
+    # the newest Go release and catches breakage before go.mod moves to it.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go
+        with:
+          go-version: stable
+          cache-key: go-stable
+      - name: Go version
+        run: go version
+      - name: go test
+        run: go test -count=1 ./...
+
+  platforms:
+    name: Go tests and smoke test (${{ matrix.name }})
+    # Full runs only (weekly, by hand), not when the release workflow calls
+    # this one: its smoke jobs run the Go tests and start the release binary
+    # on all six platforms, so a release needs one runner per platform, not
+    # two (macOS arm64 runners often have long queues).
+    if: github.event_name != 'pull_request' && !inputs.release
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Targets without a runner here (linux/arm64, windows/arm64,
+        # darwin/amd64) are built and checked by the build job only; the
+        # release workflow tests all six.
+        include:
+          - name: Windows amd64
+            os: windows-2025
+            binary: modbusly-windows-amd64.exe
+          - name: macOS arm64
+            os: macos-15
+            binary: modbusly-darwin-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
+      - name: Go version
+        run: go version
+      - name: go test
+        run: go test -count=1 ./...
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: bin/cross
+      - name: Smoke test of the production binary
+        env:
+          MODBUSLY_SMOKE_BIN: ${{ github.workspace }}/bin/cross/${{ matrix.binary }}
+        run: |
+          # Artifacts do not keep the executable bit.
+          if [[ "$RUNNER_OS" != "Windows" ]]; then
+            chmod +x "$MODBUSLY_SMOKE_BIN"
+          fi
+          go test -tags smoke -count=1 -run '^TestSmoke' -v ./cmd/modbusly

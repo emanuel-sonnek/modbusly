@@ -1,0 +1,39 @@
+# Sets up Go like actions/setup-go, but with a build and module cache of the
+# calling job's own. setup-go's built-in cache uses one key for every job, so
+# the job that finishes first (often the smallest) saves it and the others
+# restore a cache without what they build; here each job keeps its own: the
+# cross-compiled standard library, the race-detector build, staticcheck and
+# the other tools run with `go run`. The key changes with the Go version and
+# go.mod, not with every source change, so a cache is saved once and not on
+# every push (go.mod lists no dependencies, so there is no go.sum).
+name: Set up Go with a per-job cache
+description: actions/setup-go with a build and module cache keyed per job
+inputs:
+  cache-key:
+    description: Name of the cache, one per job
+    required: true
+  go-version:
+    description: Go version to install instead of the toolchain of go.mod, for example stable
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: go
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version: ${{ inputs.go-version }}
+        go-version-file: ${{ inputs.go-version == '' && 'go.mod' || '' }}
+        check-latest: ${{ inputs.go-version == 'stable' }}
+        cache: false
+    - id: paths
+      shell: bash
+      run: |
+        echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+        echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ steps.paths.outputs.build }}
+          ${{ steps.paths.outputs.modules }}
+        key: go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod') }}

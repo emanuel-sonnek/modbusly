@@ -1,0 +1,103 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+#
+# Release artefacts of Modbusly, built with GoReleaser v2.19.0 (OSS):
+# six native executables with the web interface embedded, their archives and
+# checksums.txt. The frontend must be built first (npm run build in web/).
+# GoReleaser only builds; it publishes nothing (release.disable). The release
+# workflow (.github/workflows/release.yml) verifies the files and uploads
+# them to a draft GitHub release in a separate job. Procedure and checks:
+# docs/releasing.md.
+#
+#   goreleaser check
+#   goreleaser release --snapshot --clean   # dry run into dist/, any commit
+#   goreleaser release --clean              # on a vX.Y.Z tag
+version: 2
+
+project_name: modbusly
+
+before:
+  hooks:
+    # Fails early when the frontend has not been built.
+    - test -f internal/webui/dist/index.html
+    - scripts/third-party-notices.sh bin/release/THIRD_PARTY_NOTICES.md
+    # Icon and version information of modbusly.exe (cmd/modbusly/*.syso).
+    - env VERSION={{ .Version }} scripts/windows-resources.sh
+
+builds:
+  - id: modbusly
+    main: ./cmd/modbusly
+    binary: modbusly
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, windows, darwin]
+    goarch: [amd64, arm64]
+    tags: [embedui]
+    # -buildvcs=false: the image built by the Containerfile has no .git, so
+    # without it the image's binaries could not equal these; the version
+    # stamp names the tag. Same flags as scripts/build.sh otherwise.
+    flags:
+      - -trimpath
+      - -buildvcs=false
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    # File times from the commit, so that a rebuild is byte-identical.
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: modbusly
+    ids: [modbusly]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    wrap_in_directory: true
+    # Owner and times fixed, so that the archives do not depend on the
+    # machine or the moment they are built on.
+    builds_info:
+      owner: root
+      group: root
+      mode: 0755
+      mtime: "{{ .CommitDate }}"
+    files:
+      - src: LICENSE
+        info: &fileinfo
+          owner: root
+          group: root
+          mode: 0644
+          mtime: "{{ .CommitDate }}"
+      - src: README.md
+        info: *fileinfo
+      - src: bin/release/THIRD_PARTY_NOTICES.md
+        dst: THIRD_PARTY_NOTICES.md
+        info: *fileinfo
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+metadata:
+  mod_timestamp: "{{ .CommitTimestamp }}"
+
+snapshot:
+  # A pre-release of the next patch version, never mistaken for a release.
+  version_template: "{{ incpatch .Version }}-snapshot"
+
+# Release notes of the draft (dist/CHANGELOG.md, written on tags only):
+# the commits since the previous tag, grouped by Conventional Commits type.
+changelog:
+  use: git
+  groups:
+    - title: Features
+      regexp: '^feat(\([^)]+\))?!?:'
+      order: 0
+    - title: Fixes
+      regexp: '^fix(\([^)]+\))?!?:'
+      order: 1
+    - title: Other changes
+      order: 999
+
+release:
+  # Publishing is a separate, reviewed step: the release workflow creates a
+  # draft from the verified files, and a maintainer publishes it.
+  disable: true

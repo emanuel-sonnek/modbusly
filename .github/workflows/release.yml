@@ -1,0 +1,312 @@
+# Release: builds, verifies and, on a version tag, stages a release of
+# Modbusly. Procedure, versioning and what each job checks:
+# docs/releasing.md.
+#
+# - A tag vMAJOR.MINOR.PATCH[-PRERELEASE] on a commit of main runs every CI
+#   check, builds the six archives and checksums.txt with GoReleaser,
+#   verifies them, starts each binary and runs the Go tests on a runner of
+#   its platform, builds the multi-platform image and compares its binaries
+#   with the archives.
+#   Only then, in the release environment, it creates a DRAFT GitHub
+#   release with exactly the verified files and pushes the image to GHCR.
+#   Publishing the draft is a maintainer's manual step.
+# - Run on demand (workflow_dispatch), it does the same with a snapshot
+#   version and publishes nothing.
+#
+# Write permissions exist only in the publish job, and no third-party
+# action is used: GoReleaser is built with go install (Go checksum
+# database), the image with the runner's Podman (ADR 0006), the release
+# created with the gh CLI of the runner. The binaries are not code-signed
+# (docs/installation.md#unsigned-binaries). Pin updates as in ci.yml.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Distinct from the group of the CI workflow called below, which is
+  # derived from this workflow's name.
+  group: release-artefacts-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GORELEASER: github.com/goreleaser/goreleaser/v2@v2.19.0
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    with:
+      # The smoke jobs below run the Go tests and start every release binary
+      # on its platform, so CI skips its own Windows and macOS jobs.
+      release: true
+    permissions:
+      contents: read
+
+  build:
+    name: Build and verify release artefacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # GoReleaser needs the tags and history for the version and the
+          # release notes; main is needed to check where the tag points.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Release tag is SemVer and on main
+        if: github.event_name == 'push'
+        run: |
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$GITHUB_REF_NAME" =~ $semver ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is not vMAJOR.MINOR.PATCH[-PRERELEASE] (no build metadata)"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME points to $GITHUB_SHA, which is not on main"
+            exit 1
+          fi
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
+      - name: Go version matches the toolchain in go.mod
+        run: |
+          want="$(sed -n 's/^toolchain //p' go.mod)"
+          echo "go.mod toolchain: $want, installed: $(go env GOVERSION)"
+          [[ "$(go env GOVERSION)" == "$want" ]]
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the frontend
+        working-directory: web
+        # web/.npmrc refuses install scripts and other Node.js versions.
+        run: |
+          npm ci --no-fund --no-audit
+          npm run build
+      - name: Install GoReleaser
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" go install "$GORELEASER"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Check the GoReleaser configuration
+        run: goreleaser check
+      - name: Build the archives and checksums
+        # No token in the environment: GoReleaser only builds
+        # (release.disable in .goreleaser.yaml).
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            goreleaser release --clean
+          else
+            goreleaser release --clean --snapshot
+          fi
+      - name: Version
+        id: metadata
+        run: |
+          version="$(jq -r .version dist/metadata.json)"
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::GoReleaser built version $version for tag $GITHUB_REF_NAME"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: A second build is byte-identical
+        run: |
+          cp dist/checksums.txt "$RUNNER_TEMP/checksums.first"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            goreleaser release --clean
+          else
+            goreleaser release --clean --snapshot
+          fi
+          diff "$RUNNER_TEMP/checksums.first" dist/checksums.txt
+      - name: Verify the artefacts
+        run: |
+          MODBUSLY_RELEASE_DIR="$PWD/dist" go test -tags release -count=1 -run '^TestRelease' -v ./cmd/modbusly
+      - name: Release notes
+        env:
+          VERSION: ${{ steps.metadata.outputs.version }}
+        run: |
+          {
+            echo "Modbusly $VERSION for Linux, Windows and macOS (amd64 and arm64)."
+            echo "Download, verify and start it as described in the [installation guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/v$VERSION/docs/installation.md)."
+            echo
+            if [[ -f dist/CHANGELOG.md ]]; then
+              cat dist/CHANGELOG.md
+            else
+              echo "Dry run: no release notes for a snapshot."
+            fi
+          } > dist/release-notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt
+            dist/metadata.json
+            dist/release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke:
+    name: Release binary started (${{ matrix.name }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # One runner per target, so that every release binary runs on its
+        # own platform before anything is published.
+        include:
+          - name: Linux amd64
+            os: ubuntu-24.04
+            target: linux_amd64
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+            target: linux_arm64
+          - name: Windows amd64
+            os: windows-2025
+            target: windows_amd64
+          - name: Windows arm64
+            os: windows-11-arm
+            target: windows_arm64
+          - name: macOS arm64
+            os: macos-15
+            target: darwin_arm64
+          - name: macOS amd64
+            os: macos-15-intel
+            target: darwin_amd64
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+      - name: Verify and extract the archive as docs/installation.md describes
+        if: runner.os != 'Windows'
+        working-directory: dist
+        run: |
+          archive="modbusly_${VERSION}_${TARGET}.tar.gz"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            grep " $archive\$" checksums.txt | shasum -a 256 -c
+          else
+            grep " $archive\$" checksums.txt | sha256sum -c
+          fi
+          tar -xzf "$archive"
+          echo "MODBUSLY_SMOKE_BIN=$PWD/modbusly_${VERSION}_${TARGET}/modbusly" >> "$GITHUB_ENV"
+      - name: Verify and extract the archive as docs/installation.md describes
+        if: runner.os == 'Windows'
+        working-directory: dist
+        shell: pwsh
+        run: |
+          $archive = "modbusly_$($env:VERSION)_$($env:TARGET).zip"
+          $line = Get-Content checksums.txt | Where-Object { $_.EndsWith(" $archive") }
+          $expected = ($line -split '\s+')[0]
+          $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          if ($actual -ne $expected) { throw "checksum mismatch for ${archive}: $actual, want $expected" }
+          Expand-Archive -Path $archive -DestinationPath .
+          "MODBUSLY_SMOKE_BIN=$PWD\modbusly_$($env:VERSION)_$($env:TARGET)\modbusly.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Smoke test of the release binary
+        env:
+          MODBUSLY_SMOKE_VERSION: ${{ needs.build.outputs.version }}
+        run: go test -tags smoke -count=1 -run '^TestSmoke' -v ./cmd/modbusly
+      - name: Go tests on this platform
+        # In place of CI's platforms job, which a release skips, so that a
+        # release needs one runner per platform; also covers linux/arm64,
+        # windows/arm64 and darwin/amd64, where CI runs no tests.
+        run: go test -count=1 ./...
+
+  image:
+    name: Container image (linux/amd64, linux/arm64) matches the archives
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+      - name: Podman version
+        run: podman version --format 'Podman {{.Client.Version}}'
+      - name: Build the image and compare it with the archives
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: scripts/release-image.sh
+
+  publish:
+    name: Draft release and image push
+    # Tags only; a dry run ends with the checks above.
+    # Runs only when every needed job succeeded.
+    if: github.event_name == 'push'
+    needs: [ci, build, smoke, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Protect this environment with required reviewers in the repository
+    # settings (docs/releasing.md); the job then waits for approval.
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::error::a release for $GITHUB_REF_NAME already exists; it is never replaced"
+            exit 1
+          fi
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag "${prerelease[@]}" \
+            --title "Modbusly $VERSION" --notes-file dist/release-notes.md \
+            dist/*.tar.gz dist/*.zip dist/checksums.txt
+      - name: Log in to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: podman login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+      - name: Build, compare and push the image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}" \
+            SOURCE="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            scripts/release-image.sh --push
+      - name: Log out
+        if: always()
+        run: podman logout ghcr.io
